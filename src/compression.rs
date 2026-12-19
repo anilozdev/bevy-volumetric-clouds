@@ -349,12 +349,12 @@ pub fn measure(volume: &CloudDetailVolume, reconstructed: &DenseVolume) -> Cloud
         for y in 0..WORLEY_DIM {
             for x in 0..WORLEY_DIM {
                 let value = reconstructed.get(x, y, z, 0) as f64;
-                for channel in 0..4 {
+                for channel_sse in &mut per_channel_sse {
                     let reference = volume.get(x, y, z) as f64;
                     let error = value - reference;
                     total_sse += error * error;
                     total_count += 1;
-                    per_channel_sse[channel] += error * error;
+                    *channel_sse += error * error;
                     per_channel_count += 1;
                     max_abs = max_abs.max(error.abs());
                 }

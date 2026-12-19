@@ -56,7 +56,7 @@ cargo run --release --example demo --features fly_camera,debug
 ```
 
 - Press `T` (or use the checkbox in the egui window) to switch between
-  **Dense Texture3D (Original)** and **bevy-tvol Compressed**.
+  **Dense `Texture3D` (Original)** and **bevy-tvol Compressed**.
 - The UI also selects the method (Tensor-Train / Tucker) and storage precision
   (f16 / f32), and displays the exact VRAM bytes, compression ratio, PSNR and
   RMSE of both modes.
@@ -104,7 +104,7 @@ isolated GPU pass timer.
 
 | Detail source | Mean frame | FPS | Min | Max |
 | --- | ---: | ---: | ---: | ---: |
-| Dense Texture3D | 2.678 ms | 373.4 | 2.204 ms | 3.256 ms |
+| Dense `Texture3D` | 2.678 ms | 373.4 | 2.204 ms | 3.256 ms |
 | bevy-tvol Tensor-Train 8x8 f16 | 35.936 ms | 27.8 | 35.165 ms | 36.845 ms |
 | bevy-tvol Tensor-Train 16x16 f16 | 71.613 ms | 14.0 | 70.497 ms | 72.980 ms |
 
