@@ -19,16 +19,25 @@ use bevy::{
     },
     window::{PresentMode, WindowResolution},
 };
-use bevy_volumetric_clouds::{CloudsPlugin, config::CloudsConfig};
+use bevy_volumetric_clouds::{CloudsPlugin, compression::CloudDetailMode, config::CloudsConfig};
 
 /// Frames rendered before each measured block.
 const WARMUP_FRAMES: u32 = 90;
 /// Frames measured in each block.
 const MEASURE_FRAMES: u32 = 240;
 
+/// The on-the-fly sampler is orders of magnitude slower, so its blocks are
+/// shortened to keep the benchmark from stalling.
+fn scaled_frames(mode: CloudDetailMode, frames: u32) -> u32 {
+    match mode {
+        CloudDetailMode::OnTheFly => (frames / 4).max(10),
+        _ => frames,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Phase {
-    compressed: bool,
+    mode: CloudDetailMode,
     warmup: bool,
     frames: u32,
 }
@@ -41,36 +50,40 @@ struct Bench {
     sum: f64,
     min: f32,
     max: f32,
-    measured: Vec<(bool, f64, f32, f32)>,
+    measured: Vec<(CloudDetailMode, f64, f32, f32)>,
     done: bool,
 }
 
 impl Default for Bench {
     fn default() -> Self {
+        let modes = [
+            CloudDetailMode::Dense,
+            CloudDetailMode::StreamingCache,
+            CloudDetailMode::OnTheFly,
+        ];
         let mut phases = Vec::new();
-        // Warm both pipelines (shader compilation, first-frame uploads).
-        phases.push(Phase {
-            compressed: false,
-            warmup: true,
-            frames: WARMUP_FRAMES,
-        });
-        phases.push(Phase {
-            compressed: true,
-            warmup: true,
-            frames: WARMUP_FRAMES,
-        });
-        // Two measured blocks per mode, in alternating order.
-        for compressed in [false, true, false, true] {
+        // Warm every pipeline (shader compilation, first-frame uploads).
+        for mode in modes {
             phases.push(Phase {
-                compressed,
+                mode,
                 warmup: true,
-                frames: WARMUP_FRAMES / 2,
+                frames: scaled_frames(mode, WARMUP_FRAMES),
             });
-            phases.push(Phase {
-                compressed,
-                warmup: false,
-                frames: MEASURE_FRAMES,
-            });
+        }
+        // Two measured blocks per mode, in alternating order.
+        for _ in 0..2 {
+            for mode in modes {
+                phases.push(Phase {
+                    mode,
+                    warmup: true,
+                    frames: scaled_frames(mode, WARMUP_FRAMES / 2),
+                });
+                phases.push(Phase {
+                    mode,
+                    warmup: false,
+                    frames: scaled_frames(mode, MEASURE_FRAMES),
+                });
+            }
         }
         Self {
             phases,
@@ -155,7 +168,7 @@ fn run_bench(
 
     let delta = time.delta_secs();
     let phase = bench.phases[bench.phase];
-    config.use_compressed_detail = phase.compressed;
+    config.detail_mode = phase.mode;
 
     // Skip the switch frame itself: it still contains the previous mode's work.
     if !phase.warmup && bench.frame_in_phase > 0 {
@@ -170,7 +183,7 @@ fn run_bench(
             let samples = (phase.frames - 1) as f64;
             let mean = bench.sum / samples;
             let (min, max) = (bench.min, bench.max);
-            bench.measured.push((phase.compressed, mean, min, max));
+            bench.measured.push((phase.mode, mean, min, max));
         }
         bench.phase += 1;
         bench.frame_in_phase = 0;
@@ -191,25 +204,21 @@ fn report(bench: &Bench) {
         "{:>24} {:>10} {:>10} {:>10} {:>10}",
         "mode", "mean ms", "FPS", "min ms", "max ms"
     );
-    for compressed in [false, true] {
-        let runs: Vec<_> = bench
-            .measured
-            .iter()
-            .filter(|(c, ..)| *c == compressed)
-            .collect();
+    for mode in [
+        CloudDetailMode::Dense,
+        CloudDetailMode::StreamingCache,
+        CloudDetailMode::OnTheFly,
+    ] {
+        let runs: Vec<_> = bench.measured.iter().filter(|(m, ..)| *m == mode).collect();
         if runs.is_empty() {
             continue;
         }
         let mean_seconds = runs.iter().map(|(_, s, ..)| s).sum::<f64>() / runs.len() as f64;
         let min = runs.iter().map(|(_, _, m, _)| *m).fold(f32::MAX, f32::min);
         let max = runs.iter().map(|(_, _, _, m)| *m).fold(0.0, f32::max);
-        let label = if compressed {
-            "bevy-tvol compressed"
-        } else {
-            "Dense Texture3D"
-        };
         println!(
-            "{label:>24} {:>10.3} {:>10.1} {:>10.3} {:>10.3}",
+            "{:>24} {:>10.3} {:>10.1} {:>10.3} {:>10.3}",
+            mode.label(),
             mean_seconds * 1000.0,
             1.0 / mean_seconds,
             min * 1000.0,

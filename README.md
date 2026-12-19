@@ -25,10 +25,12 @@
 > **This is a fork.** It is based on
 > [evroon/bevy-volumetric-clouds](https://github.com/evroon/bevy-volumetric-clouds)
 > and is maintained by [anilozdev](https://github.com/anilozdev). It showcases
-> [anilozdev/bevy-tvol](https://github.com/anilozdev/bevy-tvol) v0.4.0: the 3D
-> cloud detail noise is Tucker / Tensor-Train compressed and sampled directly
-> from GPU storage buffers with bevy-tvol's exact factor-space trilinear WGSL
-> sampler, with a live toggle against the original dense `Texture3D`.
+> [anilozdev/bevy-tvol](https://github.com/anilozdev/bevy-tvol) v0.5.0: the 3D
+> cloud detail noise is Tucker / Tensor-Train compressed and either sampled
+> directly from GPU storage buffers (v0.4 on-the-fly) or decompressed once on
+> the GPU into a reusable `R32Float` `Texture3D` streaming cache (v0.5) that is
+> raymarched with hardware trilinear filtering. Three modes are live-switchable
+> against the original dense `Texture3D`.
 
 This is a plugin for [Bevy](https://github.com/bevyengine/bevy) that renders volumetric clouds
 using the method of Horizon Zero Dawn by Guerilla Games (see [credits](#credits)).
@@ -36,18 +38,30 @@ using the method of Horizon Zero Dawn by Guerilla Games (see [credits](#credits)
 ## bevy-tvol integration (this fork)
 
 The `cloud_worley_image` volume (`32 x 32 x 32`, RGBA32F) is the only 3D noise
-texture in the renderer. All four of its channels store the same scalar, so the
-fork compresses that channel once (the shader reads `.r`) and reconstructs it in
-the shader with `bevy_tvol::shaders::tvol_sample` v0.4. The compressed volume is
-built as a periodic extension (`33^3`, slice 32 duplicates slice 0), so
-trilinear sampling on `[0, 32)` preserves the original repeat-wrapped UV
-semantics exactly across the texture seam.
+texture in the renderer. All four of its channels store the same scalar and the
+shader only reads `.r`, so one single-channel compressed volume represents the
+whole texture exactly; `TvolStreamingCache` is single-channel (`R32Float`), and
+one cache per quality preset is enough. The compressed volume is built as a
+periodic extension (`33^3`, slice 32 duplicates slice 0), so sampling on
+`[0, 32)` preserves the original repeat-wrapped UV semantics exactly across the
+texture seam.
 
-- Dense path: `textureLoad` of the `Texture3D` (unchanged).
-- bevy-tvol path: header uniform + packed factor storage buffer, sampled in
-  factor space by the compute shader.
-- Both paths are live-switchable; the dense `Texture3D` stays allocated so the
-  toggle is instant.
+Three detail modes are selectable in the egui panel and cycled with `T`:
+
+| Mode | Detail source | Shader |
+| --- | --- | --- |
+| **Dense `Texture3D`** | Uncompressed `RGBA32F` texture | `textureLoad` (baseline) |
+| **v0.5 Streaming Cache** (default) | `.tvol` decompressed once on the GPU into a reusable `R32Float` `Texture3D` | `textureSampleLevel` with hardware trilinear filtering |
+| **v0.4 On-the-fly** (legacy) | compressed factors straight from storage buffers | `bevy_tvol::shaders::tvol_sample` factor-space sampling |
+
+`bevy_tvol::TvolPlugin` registers the `.tvol` asset, the shared WESL sampler and
+`TvolCachePlugin` (the separable `tvol_decompress.wgsl` compute passes).
+`CloudsPlugin` spawns one `TvolStreamingCache` entity per preset and binds the
+resulting `Texture3D` into the cloud compute pass. The dense `Texture3D` stays
+allocated so every switch is instant.
+
+Quality presets: **Tensor-Train 16x16 f16** (default), Tensor-Train 8x8 f16 and
+Tucker 20x20x20 f16.
 
 ### Run the demo
 
@@ -55,22 +69,79 @@ semantics exactly across the texture seam.
 cargo run --release --example demo --features fly_camera,debug
 ```
 
-- Press `T` (or use the checkbox in the egui window) to switch between
-  **Dense `Texture3D` (Original)** and **bevy-tvol Compressed**.
-- The UI also selects the method (Tensor-Train / Tucker) and storage precision
-  (f16 / f32), and displays the exact VRAM bytes, compression ratio, PSNR and
-  RMSE of both modes.
+- Press `T` (or use the dropdown in the egui window) to cycle
+  **Dense `Texture3D` -> v0.5 Streaming Cache -> v0.4 On-the-fly**.
+- The UI also selects the quality preset and displays the exact VRAM bytes,
+  compression ratio, PSNR and RMSE of each representation.
 - `Y` hides the UI, `Escape` quits.
 
 ### Reproduce the benchmarks
 
 ```sh
 cargo run --release --example bench_clouds       # compression, PSNR/RMSE, rank sweep
-cargo run --release --example bench_gpu_clouds    # GPU frame time, dense vs bevy-tvol
+cargo run --release --example bench_gpu_clouds    # GPU frame time, all three modes
 ```
 
 `bench_gpu_clouds` accepts `CLOUD_BENCH_ADAPTER` (adapter name substring, e.g.
 `9070`) and `CLOUD_BENCH_BACKEND` (`vulkan`, `dx12`, ...).
+
+### Automated capture
+
+`CLOUDS_CAPTURE_DIR` enables a deterministic capture/benchmark run in the demo:
+fixed camera, frozen cloud time and wind, per-mode warmup and steady-state
+frame-time logging, and full-resolution PNG captures through Bevy
+`Screenshot::primary_window()` + `save_to_disk`.
+
+```powershell
+$env:CLOUDS_CAPTURE_DIR = "$PWD\captures"
+cargo run --release --example demo --features debug
+python scripts/compare_captures.py captures   # PSNR/MAE + side-by-side PNG
+```
+
+It writes `dense.png`, `streaming_cache.png`, `on_the_fly.png`,
+`benchmark_results.txt` and `comparison_side_by_side.png` into the capture
+directory (gitignored).
+
+### Measured 3-way comparison on RX 9070 XT
+
+AMD Radeon RX 9070 XT, Vulkan, AMD proprietary driver 26.12.1 (LLPC), Ryzen 9
+9950X, Windows 11. 1920x1080 window, vsync off, fixed camera, frozen time and
+wind, default 12 march / 6 shadow steps. Frame time is end-to-end wall clock,
+not an isolated GPU pass timer.
+
+| Mode | Preset | FPS | Frame ms | Resident VRAM | vs dense | PSNR |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Dense `Texture3D` | - | 409.6 | 2.442 | 524,288 B | 1.00x | - |
+| **v0.5 Streaming Cache** | **TT 16x16 f16** | **395.1** | **2.531** | **162,836 B** | **3.22x** | **31.64 dB** |
+| v0.5 Streaming Cache | TT 8x8 f16 | 386.8 | 2.585 | 149,108 B | 3.52x | 28.01 dB |
+| v0.4 On-the-fly | TT 16x16 f16 | 21.9 | 45.771 | 19,088 B | 27.47x | 31.64 dB |
+
+Resident VRAM is the `.tvol` payload (80 B header + factors) plus, for the
+streaming cache, the `33^3` `R32Float` cache texture (143,748 B). The dense
+reference is `32^3` RGBA32F (524,288 B; one unique channel is 131,072 B). PSNR
+is the CPU reconstruction of the shipped payload against the dense volume.
+
+The streaming cache raymarches at dense speed (2.53 ms vs 2.44 ms, within
+run-to-run noise) and is **18x faster than the v0.4 on-the-fly sampler** on the
+same payload, while keeping the same `.tvol` footprint.
+
+### Image comparison (captured PNGs)
+
+Pixel metrics between the captured frames (peak = 1.0 over the 8-bit sRGB
+images):
+
+| Pair | Region | PSNR | MAE |
+| --- | --- | ---: | ---: |
+| Dense vs v0.5 Streaming Cache (TT 16x16) | full image | 34.84 dB | 0.0037 |
+| Dense vs v0.5 Streaming Cache (TT 16x16) | clouds (no HUD) | 34.88 dB | 0.0041 |
+| v0.5 Streaming Cache vs v0.4 On-the-fly | full image | 43.55 dB | 0.00014 |
+| v0.5 Streaming Cache vs v0.4 On-the-fly | clouds (no HUD) | **75.34 dB** | **0.000007** |
+
+The streaming cache and the on-the-fly sampler consume the same `.tvol`
+payload: 75 dB PSNR on the cloud region means the hardware-filtered cache
+reproduces the compressed field with no visible degradation. The remaining
+dense-vs-streaming difference is the low-rank approximation itself (plus the
+dense path's nearest-neighbour detail lookup).
 
 ### Measured compression (real generated Worley volume)
 
@@ -95,21 +166,6 @@ small variants. f16 storage is essentially free in quality (identical PSNR to
 two decimals at half the payload). Tensor-Train is much cheaper to evaluate on
 the GPU than Tucker at the same rank.
 
-### Measured GPU frame time
-
-AMD Radeon RX 9070 XT, Vulkan, AMD proprietary driver 26.12.1 (LLPC), Ryzen 9
-9950X, Windows 11. Window 1280x720, vsync off, cloud compute fixed at 1920x1080
-with the default 12 march / 6 shadow steps. Wall-clock frame time, not an
-isolated GPU pass timer.
-
-| Detail source | Mean frame | FPS | Min | Max |
-| --- | ---: | ---: | ---: | ---: |
-| Dense `Texture3D` | 2.678 ms | 373.4 | 2.204 ms | 3.256 ms |
-| bevy-tvol Tensor-Train 8x8 f16 | 35.936 ms | 27.8 | 35.165 ms | 36.845 ms |
-| bevy-tvol Tensor-Train 16x16 f16 | 71.613 ms | 14.0 | 70.497 ms | 72.980 ms |
-
-Rows come from separate runs; frame times vary by a few percent between runs.
-
 ### Honest caveats
 
 - Worley noise is high-frequency and hits the tensor **rank wall**: at useful
@@ -118,9 +174,10 @@ Rows come from separate runs; frame times vary by a few percent between runs.
   detail. This is not a replacement for f16 dense storage either: RGBA16F would
   be 262,144 B with near-lossless quality, while bevy-tvol trades quality for a
   10-100x smaller footprint.
-- The compressed sampler is **much slower** than a hardware-filtered texture
-  fetch (measured 72 ms vs 2.8 ms frame time). The VRAM savings are real, and so
-  is the runtime cost. The demo therefore defaults to the dense path.
+- The streaming cache buys back the sampling speed of a dense texture, but it
+  needs one uncompressed frame resident: 162,836 B total for a `33^3`
+  `R32Float` cache plus the payload, versus 19,088 B for on-the-fly alone. The
+  on-the-fly mode remains the option when even one frame does not fit.
 - The 1920x1920 cloud atlas is a 2D texture and is not compressed; bevy-tvol
   targets 3D/4D volumes.
 

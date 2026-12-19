@@ -5,8 +5,10 @@ use bevy_egui::{
 };
 
 use super::{
-    compression::{CloudDetailCompression, CompressionMethod, CompressionPrecision},
-    config::CloudsConfig,
+    compression::{
+        CloudDetailCompression, CloudDetailMode, CloudDetailPreset, STREAMING_CACHE_BYTES,
+    },
+    config::{CaptureStats, CloudsConfig},
 };
 
 #[expect(dead_code)]
@@ -31,41 +33,25 @@ fn compression_ui(
     compression: Option<&CloudDetailCompression>,
     ui: &mut Ui,
 ) {
-    ui.checkbox(
-        &mut config.use_compressed_detail,
-        "bevy-tvol compressed detail (T)",
-    );
-    ui.end_row();
-
-    egui::ComboBox::from_id_salt("compression_method")
-        .selected_text(config.compression_method.label())
+    egui::ComboBox::from_id_salt("detail_mode")
+        .selected_text(config.detail_mode.label())
         .show_ui(ui, |ui| {
-            ui.selectable_value(
-                &mut config.compression_method,
-                CompressionMethod::TensorTrain,
-                "Tensor-Train",
-            );
-            ui.selectable_value(
-                &mut config.compression_method,
-                CompressionMethod::Tucker,
-                "Tucker",
-            );
+            for mode in [
+                CloudDetailMode::Dense,
+                CloudDetailMode::StreamingCache,
+                CloudDetailMode::OnTheFly,
+            ] {
+                ui.selectable_value(&mut config.detail_mode, mode, mode.label());
+            }
         });
     ui.end_row();
 
-    egui::ComboBox::from_id_salt("compression_precision")
-        .selected_text(config.compression_precision.label())
+    egui::ComboBox::from_id_salt("detail_preset")
+        .selected_text(config.detail_preset.label())
         .show_ui(ui, |ui| {
-            ui.selectable_value(
-                &mut config.compression_precision,
-                CompressionPrecision::F16,
-                "f16 storage",
-            );
-            ui.selectable_value(
-                &mut config.compression_precision,
-                CompressionPrecision::F32,
-                "f32 storage",
-            );
+            for preset in CloudDetailPreset::ALL {
+                ui.selectable_value(&mut config.detail_preset, preset, preset.label());
+            }
         });
     ui.end_row();
 
@@ -73,16 +59,19 @@ fn compression_ui(
         let dense = compression.dense_rgba_bytes();
         ui.label(format!("Dense Texture3D: {dense} B ({} KiB)", dense / 1024));
         ui.end_row();
-        if let Some(variant) =
-            compression.variant(config.compression_method, config.compression_precision)
-        {
+        if let Some(variant) = compression.variant(config.detail_preset) {
             let vram = variant.vram_bytes();
             ui.label(format!(
-                "bevy-tvol {}: {} B ({:.2}x, {:.1} KiB)",
+                ".tvol {}: {} B ({:.2}x, {:.1} KiB)",
                 variant.label(),
                 vram,
                 dense as f64 / vram as f64,
                 vram as f64 / 1024.0
+            ));
+            ui.end_row();
+            ui.label(format!(
+                "Streaming cache Texture3D: {STREAMING_CACHE_BYTES} B ({:.1} KiB, R32Float 33^3)",
+                STREAMING_CACHE_BYTES as f64 / 1024.0
             ));
             ui.end_row();
             ui.label(format!(
@@ -92,6 +81,18 @@ fn compression_ui(
             ui.end_row();
         }
     }
+}
+
+/// Compact stats overlay used by the automated capture driver: mode, preset,
+/// live FPS and phase in the top-left corner so the clouds stay visible.
+fn capture_overlay(stats: &CaptureStats, ui: &mut Ui) {
+    ui.label(format!("Mode:   {}", stats.mode));
+    ui.label(format!("Preset: {}", stats.preset));
+    ui.label(format!(
+        "FPS:    {:.1}  ({:.2} ms)",
+        stats.fps, stats.frame_ms
+    ));
+    ui.label(format!("Phase:  {}", stats.phase));
 }
 
 pub fn clouds_ui(
@@ -197,6 +198,7 @@ pub fn clouds_ui(
 pub fn ui_system(
     mut clouds_config: ResMut<CloudsConfig>,
     compression: Option<Res<CloudDetailCompression>>,
+    capture: Option<Res<CaptureStats>>,
     mut contexts: EguiContexts,
     keys: Res<ButtonInput<KeyCode>>,
 ) {
@@ -204,10 +206,14 @@ pub fn ui_system(
         clouds_config.ui_visible = !clouds_config.ui_visible;
     }
 
+    let Ok(ctx) = contexts.ctx_mut() else {
+        return;
+    };
+
     if clouds_config.ui_visible {
         egui::Window::new("Clouds configuration")
             .current_pos(Pos2 { x: 10.0, y: 320.0 })
-            .show(contexts.ctx_mut().unwrap(), |ui| {
+            .show(ctx, |ui| {
                 egui::Grid::new("3dworld_grid")
                     .num_columns(2)
                     .spacing([40.0, 4.0])
@@ -216,5 +222,15 @@ pub fn ui_system(
                         clouds_ui(clouds_config.as_mut(), compression.as_deref(), ui);
                     });
             });
+    }
+
+    if let Some(capture) = capture
+        && capture.active
+    {
+        egui::Window::new("capture")
+            .current_pos(Pos2 { x: 10.0, y: 10.0 })
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| capture_overlay(&capture, ui));
     }
 }

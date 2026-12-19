@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use crate::compression::{CompressionMethod, CompressionPrecision};
+use crate::compression::{CloudDetailMode, CloudDetailPreset};
 
 #[derive(Resource, Clone, Copy)]
 /// The configuration that gets passed to the compute shader that renders the clouds.
@@ -76,13 +76,14 @@ pub struct CloudsConfig {
     pub render_resolution: Vec2,
     /// Velocity of the wind.
     pub wind_velocity: Vec3,
-    /// Sample the 3D detail noise from the bevy-tvol compressed representation
-    /// instead of the dense `Texture3D`. Toggle at runtime with `T`.
-    pub use_compressed_detail: bool,
-    /// Factorization used when [`Self::use_compressed_detail`] is enabled.
-    pub compression_method: CompressionMethod,
-    /// Storage precision used when [`Self::use_compressed_detail`] is enabled.
-    pub compression_precision: CompressionPrecision,
+    /// How the 3D detail noise is sampled (dense texture, v0.5 streaming
+    /// cache, or v0.4 on-the-fly). Toggle at runtime with `T`.
+    pub detail_mode: CloudDetailMode,
+    /// Quality preset of the compressed detail representation.
+    pub detail_preset: CloudDetailPreset,
+    /// When set, the cloud animation clock is frozen at this many seconds and
+    /// wind displacement stops accumulating. Used by deterministic captures.
+    pub frozen_time: Option<f32>,
 }
 
 impl Default for CloudsConfig {
@@ -115,9 +116,29 @@ impl Default for CloudsConfig {
             ui_visible: true,
             render_resolution: Vec2::new(1920.0, 1080.0),
             wind_velocity: Vec3::new(-1.1, 0.0, 2.3),
-            use_compressed_detail: false,
-            compression_method: CompressionMethod::default(),
-            compression_precision: CompressionPrecision::default(),
+            detail_mode: CloudDetailMode::default(),
+            detail_preset: CloudDetailPreset::default(),
+            frozen_time: None,
         }
     }
+}
+
+/// Live statistics shown by the compact capture overlay.
+///
+/// The automated capture driver in the demo example fills this in; the egui
+/// panel renders it in a corner so the clouds stay visible.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct CaptureStats {
+    /// Whether the overlay is shown.
+    pub active: bool,
+    /// Current detail mode.
+    pub mode: String,
+    /// Current quality preset.
+    pub preset: String,
+    /// Current capture phase description.
+    pub phase: String,
+    /// Smoothed frames per second.
+    pub fps: f32,
+    /// Smoothed frame time in milliseconds.
+    pub frame_ms: f32,
 }

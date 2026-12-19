@@ -6,6 +6,11 @@ const MAX_DISTANCE = 1.0e9;
 const WORLEY_RESOLUTION = 32;
 const WORLEY_RESOLUTION_F32 = 32.0;
 
+// Detail sampling modes, matching `CloudDetailMode` in src/compression.rs.
+const DETAIL_MODE_DENSE = 0u;
+const DETAIL_MODE_STREAMING_CACHE = 1u;
+const DETAIL_MODE_ON_THE_FLY = 2u;
+
 struct Config {
     clouds_base_scale: f32,
     clouds_raymarch_steps_count: u32,
@@ -15,7 +20,7 @@ struct Config {
     clouds_density: f32,
     clouds_detail_scale: f32,
     clouds_detail_strength: f32,
-    use_compressed_detail: u32,
+    detail_mode: u32,
     clouds_base_edge_softness: f32,
     clouds_bottom_softness: f32,
     clouds_shadow_raymarch_steps_count: u32,
@@ -41,9 +46,13 @@ struct Config {
 
 @group(0) @binding(0) var<uniform> config: Config;
 // bevy-tvol factor-space sampler bindings, required by
-// `bevy_tvol::shaders::tvol_sample`.
+// `bevy_tvol::shaders::tvol_sample` (v0.4 on-the-fly mode).
 @group(0) @binding(1) var<uniform> tvol_header: TvolHeader;
 @group(0) @binding(2) var<storage, read> tvol_data: array<u32>;
+// bevy-tvol v0.5 streaming cache: one R32Float Texture3D decompressed on the
+// GPU from the same .tvol payload, sampled with hardware trilinear filtering.
+@group(0) @binding(3) var tvol_cache_texture: texture_3d<f32>;
+@group(0) @binding(4) var tvol_cache_sampler: sampler;
 
 @group(1) @binding(0) var clouds_render_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var clouds_atlas_texture: texture_storage_2d<rgba32float, read_write>;
@@ -77,8 +86,21 @@ fn cloud_map_base(p: vec3f, normalized_height: f32) -> f32 {
 
 fn cloud_map_detail(position: vec3f) -> f32 {
     let p = abs(position) * (0.0016 * config.clouds_base_scale * config.clouds_detail_scale);
+    // Wrap to one tile of the 32³ noise. All modes sample this same field.
+    let wrapped = p % WORLEY_RESOLUTION_F32;
 
-    if (config.use_compressed_detail != 0u) {
+    if (config.detail_mode == DETAIL_MODE_STREAMING_CACHE) {
+        // bevy-tvol v0.5: the cache Texture3D is the 33³ periodic extension
+        // (slice 32 duplicates slice 0). Texel centers sit at
+        // (i + 0.5) / 33, so voxel coordinate g maps to (g + 0.5) / 33 and
+        // hardware trilinear filtering reproduces the factor-space sample
+        // exactly, wrap seam included.
+        let uvw = (wrapped + vec3f(0.5)) / (WORLEY_RESOLUTION_F32 + 1.0);
+        return textureSampleLevel(tvol_cache_texture, tvol_cache_sampler, uvw, 0.0).r;
+    }
+
+    if (config.detail_mode == DETAIL_MODE_ON_THE_FLY) {
+        // bevy-tvol v0.4: factor-space sampling straight from storage buffers.
         // WESL strips main-module declarations that are only referenced from
         // imported modules; this keeps the sampler's data binding alive.
         let _tvol_data_len = arrayLength(&tvol_data);
@@ -86,12 +108,12 @@ fn cloud_map_detail(position: vec3f) -> f32 {
         // duplicating slice 0), so wrapping to [0, 32) preserves the original
         // repeat semantics while bevy-tvol interpolates trilinearly in
         // factor space.
-        return tvol_sample_grid(tvol_header, p % WORLEY_RESOLUTION_F32, 0u);
+        return tvol_sample_grid(tvol_header, wrapped, 0u);
     }
 
+    // Dense Texture3D baseline (DETAIL_MODE_DENSE).
     // TODO: add bilinear filtering
-    var p1 = p % 32.0;
-    let a = textureLoad(clouds_worley_texture, vec3u(u32(p1.x), u32(p1.y), u32(p1.z))).r;
+    let a = textureLoad(clouds_worley_texture, vec3u(u32(wrapped.x), u32(wrapped.y), u32(wrapped.z))).r;
 
     // TODO: add bilinear filtering
     let p2 = (p + 1.0) % 32.0;

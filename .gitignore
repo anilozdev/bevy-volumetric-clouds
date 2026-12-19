@@ -7,3 +7,6 @@ target
 **/*.rs.bk
 
 assets/saves
+
+# Automated capture output (screenshots, benchmark logs)
+captures/

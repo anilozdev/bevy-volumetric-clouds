@@ -22,7 +22,7 @@ use self::ui::ui_system;
 use bevy_egui::EguiPrimaryContextPass;
 
 use crate::{
-    compression::CloudDetailCompression,
+    compression::{CloudDetailCompression, StreamingCacheImages},
     compute::CameraMatrices,
     config::CloudsConfig,
     images::build_images,
@@ -30,6 +30,7 @@ use crate::{
     skybox::{SkyboxMaterials, init_skybox_mesh, setup_daylight, update_skybox_transform},
     uniforms::CloudsImage,
 };
+use bevy_tvol::{TvolAsset, TvolStreamingCache};
 
 use self::compute::CloudsComputePlugin;
 
@@ -44,13 +45,19 @@ impl Plugin for CloudsPlugin {
             .add_plugins((
                 CloudsComputePlugin,
                 CloudsShaderPlugin,
+                // `TvolPlugin` registers `.tvol` assets/loaders, the shared
+                // WESL sampler and `TvolCachePlugin` (the v0.5 streaming
+                // Texture3D cache compute passes).
                 bevy_tvol::TvolPlugin,
             ))
             .add_systems(
                 Startup,
                 (clouds_setup, setup_daylight, setup_cloud_detail_compression),
             )
-            .add_systems(Update, toggle_compressed_detail)
+            .add_systems(
+                Update,
+                (toggle_compressed_detail, sync_streaming_cache_images),
+            )
             .add_systems(
                 PostUpdate,
                 (update_skybox_transform, update_camera_matrices)
@@ -61,15 +68,59 @@ impl Plugin for CloudsPlugin {
     }
 }
 
-fn setup_cloud_detail_compression(mut commands: Commands) {
-    commands.insert_resource(CloudDetailCompression::generate());
+/// Entities that own one [`TvolStreamingCache`] per quality preset.
+#[derive(Resource, Clone, Debug)]
+struct StreamingCacheEntities(Vec<(usize, Entity)>);
+
+fn setup_cloud_detail_compression(
+    mut commands: Commands,
+    mut tvol_assets: ResMut<Assets<TvolAsset>>,
+) {
+    let compression = CloudDetailCompression::generate();
+
+    // bevy-tvol v0.5 keeps the .tvol payload resident and decompresses one
+    // frame into a reusable R32Float Texture3D. The cloud Worley texture is
+    // RGBA with the same scalar in every channel and the shader reads `.r`, so
+    // one single-channel cache per preset represents the whole texture.
+    let mut entities = Vec::new();
+    for (index, variant) in compression.variants().iter().enumerate() {
+        let handle = tvol_assets.add(TvolAsset::new(variant.asset.clone()));
+        let entity = commands.spawn(TvolStreamingCache::new(handle)).id();
+        entities.push((index, entity));
+    }
+    commands.insert_resource(StreamingCacheImages::new(compression.variants().len()));
+    commands.insert_resource(StreamingCacheEntities(entities));
+    commands.insert_resource(compression);
 }
 
-/// `T` switches the 3D detail noise between the dense `Texture3D` and the
-/// bevy-tvol compressed representation at runtime.
+/// Copy the cache `Texture3D` handles into a render-world-extractable resource
+/// once `TvolCachePlugin` has allocated them.
+fn sync_streaming_cache_images(
+    entities: Res<StreamingCacheEntities>,
+    caches: Query<&TvolStreamingCache>,
+    mut images: ResMut<StreamingCacheImages>,
+) {
+    for &(index, entity) in &entities.0 {
+        if images.images.get(index).is_some_and(Option::is_some) {
+            continue;
+        }
+        let Ok(cache) = caches.get(entity) else {
+            continue;
+        };
+        let Some(image) = cache.image() else {
+            continue;
+        };
+        if let Some(slot) = images.images.get_mut(index) {
+            *slot = Some(image.clone());
+        }
+    }
+}
+
+/// `T` cycles the 3D detail noise between the dense `Texture3D`, the bevy-tvol
+/// v0.5 streaming cache and the legacy v0.4 on-the-fly sampler at runtime.
 fn toggle_compressed_detail(keys: Res<ButtonInput<KeyCode>>, mut config: ResMut<CloudsConfig>) {
     if keys.just_pressed(KeyCode::KeyT) {
-        config.use_compressed_detail = !config.use_compressed_detail;
+        config.detail_mode = config.detail_mode.next();
     }
 }
 

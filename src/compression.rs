@@ -24,6 +24,14 @@ use tvol_core::{
 /// Edge length of the tiling 3D Worley texture (matches `WORLEY_RESOLUTION` in WGSL).
 pub const WORLEY_DIM: usize = 32;
 
+/// Edge length of the streaming cache `Texture3D`: the `33^3` periodic
+/// extension of the Worley volume (slice 32 duplicates slice 0).
+pub const STREAMING_CACHE_DIM: usize = WORLEY_DIM + 1;
+
+/// Bytes of one streaming cache `Texture3D` (`R32Float`, `33^3`).
+pub const STREAMING_CACHE_BYTES: usize =
+    STREAMING_CACHE_DIM * STREAMING_CACHE_DIM * STREAMING_CACHE_DIM * 4;
+
 /// Size of the GPU uniform holding [`TvolHeaderUniform`].
 pub const TVOL_HEADER_BYTES: usize = 80;
 
@@ -32,6 +40,38 @@ pub const DEFAULT_TUCKER_RANKS: [usize; 3] = [20, 20, 20];
 
 /// Default Tensor-Train ranks used by the demo.
 pub const DEFAULT_TT_RANKS: [usize; 3] = [16, 16, 0];
+
+/// Cache `Texture3D` handles for each preset, filled in once bevy-tvol has
+/// decompressed the `.tvol` payload on the GPU.
+///
+/// `TvolStreamingCache` is single-channel (`R32Float`); the cloud Worley
+/// texture stores the same scalar in all four RGBA channels and the shader only
+/// reads `.r`, so one cache per preset covers the whole texture exactly.
+#[derive(Resource, Clone, Debug, Default, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct StreamingCacheImages {
+    /// One entry per [`CloudDetailPreset`], in `CloudDetailPreset::ALL` order.
+    pub images: Vec<Option<Handle<Image>>>,
+}
+
+impl StreamingCacheImages {
+    /// Empty slots for `len` presets.
+    pub fn new(len: usize) -> Self {
+        Self {
+            images: vec![None; len],
+        }
+    }
+
+    /// Cache texture of one preset, once decompressed.
+    pub fn get(&self, preset: CloudDetailPreset) -> Option<&Handle<Image>> {
+        self.images.get(preset.index()).and_then(Option::as_ref)
+    }
+
+    /// Any ready cache texture (used when the selected one is still warming up).
+    pub fn any(&self) -> Option<&Handle<Image>> {
+        self.images.iter().flatten().next()
+    }
+}
 
 /// Compression method offered at runtime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +120,122 @@ impl CompressionPrecision {
     }
 }
 
+/// How the 3D cloud detail noise is sampled in the cloud shader.
+///
+/// All three modes read the same `32^3` noise field and are live-switchable;
+/// `T` cycles through them in this order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CloudDetailMode {
+    /// Uncompressed `RGBA32F` `Texture3D` (the original renderer path).
+    Dense = 0,
+    /// bevy-tvol v0.5 streaming cache: the `.tvol` payload is decompressed once
+    /// on the GPU into a reusable `R32Float` `Texture3D`, then sampled with
+    /// hardware trilinear filtering.
+    #[default]
+    StreamingCache = 1,
+    /// bevy-tvol v0.4 on-the-fly factor-space sampling straight from the
+    /// compressed storage buffer (legacy mode, no dense 3D texture at all).
+    OnTheFly = 2,
+}
+
+impl CloudDetailMode {
+    /// Short human-readable name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dense => "Dense Texture3D",
+            Self::StreamingCache => "v0.5 Streaming Cache",
+            Self::OnTheFly => "v0.4 On-the-fly",
+        }
+    }
+
+    /// Next mode in the `T` hotkey cycle.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dense => Self::StreamingCache,
+            Self::StreamingCache => Self::OnTheFly,
+            Self::OnTheFly => Self::Dense,
+        }
+    }
+
+    /// Value passed to the shader.
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Quality preset of the compressed detail representation.
+///
+/// Every preset is available to all three modes; the streaming cache keeps one
+/// cache entity per preset so switching is instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudDetailPreset {
+    /// Tensor-Train ranks `(16, 16)`, packed `f16` factors.
+    #[default]
+    TensorTrain16F16,
+    /// Tensor-Train ranks `(8, 8)`, packed `f16` factors.
+    TensorTrain8F16,
+    /// Tucker ranks `(20, 20, 20)`, packed `f16` factors.
+    Tucker20F16,
+}
+
+impl CloudDetailPreset {
+    /// All presets, in UI / storage order.
+    pub const ALL: [Self; 3] = [
+        Self::TensorTrain16F16,
+        Self::TensorTrain8F16,
+        Self::Tucker20F16,
+    ];
+
+    /// Index into [`Self::ALL`] and the per-preset GPU resources.
+    pub fn index(self) -> usize {
+        match self {
+            Self::TensorTrain16F16 => 0,
+            Self::TensorTrain8F16 => 1,
+            Self::Tucker20F16 => 2,
+        }
+    }
+
+    /// Short stable identifier used in benchmark output and file names.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::TensorTrain16F16 => "tt16x16_f16",
+            Self::TensorTrain8F16 => "tt8x8_f16",
+            Self::Tucker20F16 => "tucker20x20x20_f16",
+        }
+    }
+
+    /// Human-readable name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TensorTrain16F16 => "Tensor-Train 16x16 f16",
+            Self::TensorTrain8F16 => "Tensor-Train 8x8 f16",
+            Self::Tucker20F16 => "Tucker 20x20x20 f16",
+        }
+    }
+
+    /// Factorization method, ranks and precision of this preset.
+    fn params(self) -> (CompressionMethod, CompressionPrecision, [usize; 3]) {
+        match self {
+            Self::TensorTrain16F16 => (
+                CompressionMethod::TensorTrain,
+                CompressionPrecision::F16,
+                [16, 16, 0],
+            ),
+            Self::TensorTrain8F16 => (
+                CompressionMethod::TensorTrain,
+                CompressionPrecision::F16,
+                [8, 8, 0],
+            ),
+            Self::Tucker20F16 => (
+                CompressionMethod::Tucker,
+                CompressionPrecision::F16,
+                [20, 20, 20],
+            ),
+        }
+    }
+}
+
 /// Reconstruction error of one compressed variant against the dense texture.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CloudDetailMetrics {
@@ -108,6 +264,8 @@ pub struct CloudDetailVariant {
     pub header: GpuTvolHeader,
     /// Packed `u32` storage-buffer words (f32 bit patterns or f16 pairs).
     pub words: Vec<u32>,
+    /// `.tvol` asset data, kept to feed the streaming cache entities.
+    pub asset: TvolAssetData,
     /// Number of stored factor / core values.
     pub parameter_count: usize,
     /// Reconstruction error against the dense texture.
@@ -158,36 +316,16 @@ pub struct CloudDetailCompression {
 }
 
 impl CloudDetailCompression {
-    /// Regenerate the 3D Worley volume and compress it with Tucker and
-    /// Tensor-Train at both f32 and f16 storage precision.
+    /// Regenerate the 3D Worley volume and compress it with every preset.
     pub fn generate() -> Self {
         let volume = CloudDetailVolume::generate();
-        let variants = vec![
-            compress_variant(
-                &volume,
-                CompressionMethod::Tucker,
-                CompressionPrecision::F32,
-                DEFAULT_TUCKER_RANKS,
-            ),
-            compress_variant(
-                &volume,
-                CompressionMethod::Tucker,
-                CompressionPrecision::F16,
-                DEFAULT_TUCKER_RANKS,
-            ),
-            compress_variant(
-                &volume,
-                CompressionMethod::TensorTrain,
-                CompressionPrecision::F32,
-                DEFAULT_TT_RANKS,
-            ),
-            compress_variant(
-                &volume,
-                CompressionMethod::TensorTrain,
-                CompressionPrecision::F16,
-                DEFAULT_TT_RANKS,
-            ),
-        ];
+        let variants = CloudDetailPreset::ALL
+            .iter()
+            .map(|&preset| {
+                let (method, precision, ranks) = preset.params();
+                compress_variant(&volume, method, precision, ranks)
+            })
+            .collect();
         Self {
             dense_rgba_bytes: WORLEY_DIM * WORLEY_DIM * WORLEY_DIM * 4 * 4,
             dense_channel_bytes: WORLEY_DIM * WORLEY_DIM * WORLEY_DIM * 4,
@@ -222,21 +360,15 @@ impl CloudDetailCompression {
         self.channels_replicated
     }
 
-    /// Look up a variant by method and precision.
-    pub fn variant(
-        &self,
-        method: CompressionMethod,
-        precision: CompressionPrecision,
-    ) -> Option<&CloudDetailVariant> {
-        self.variants
-            .iter()
-            .find(|v| v.method == method && v.precision == precision)
+    /// Look up a variant by quality preset.
+    pub fn variant(&self, preset: CloudDetailPreset) -> Option<&CloudDetailVariant> {
+        self.variants.get(preset.index())
     }
 
     /// The best compression / quality / GPU-cost balance measured on this
     /// machine: Tensor-Train 16x16 at f16.
     pub fn default_variant(&self) -> &CloudDetailVariant {
-        self.variant(CompressionMethod::TensorTrain, CompressionPrecision::F16)
+        self.variant(CloudDetailPreset::TensorTrain16F16)
             .expect("default variant exists")
     }
 }
@@ -332,6 +464,7 @@ pub fn compress_variant(
         ranks,
         header,
         words,
+        asset: asset.data,
         parameter_count,
         metrics,
     }
@@ -523,6 +656,30 @@ fn worley_value(coord: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_mode_cycles_through_all_modes() {
+        assert_eq!(
+            CloudDetailMode::Dense.next(),
+            CloudDetailMode::StreamingCache
+        );
+        assert_eq!(
+            CloudDetailMode::StreamingCache.next(),
+            CloudDetailMode::OnTheFly
+        );
+        assert_eq!(CloudDetailMode::OnTheFly.next(), CloudDetailMode::Dense);
+        assert_eq!(CloudDetailMode::default(), CloudDetailMode::StreamingCache);
+    }
+
+    #[test]
+    fn every_preset_has_a_variant() {
+        let compression = CloudDetailCompression::generate();
+        for preset in CloudDetailPreset::ALL {
+            let variant = compression.variant(preset).expect("preset variant");
+            assert!(variant.metrics.psnr_db > 25.0, "{}", preset.label());
+        }
+        assert_eq!(compression.variants().len(), CloudDetailPreset::ALL.len());
+    }
 
     #[test]
     fn worley_volume_is_periodic_and_bounded() {

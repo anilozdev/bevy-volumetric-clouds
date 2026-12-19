@@ -10,8 +10,9 @@ use bevy::{
             AsBindGroup, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
             BindGroupLayoutEntries, Buffer, BufferInitDescriptor, BufferUsages,
             CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor,
-            ComputePipelineDescriptor, PipelineCache, ShaderStages, UniformBuffer,
-            binding_types::{storage_buffer_read_only, uniform_buffer},
+            ComputePipelineDescriptor, PipelineCache, SamplerBindingType, ShaderStages,
+            TextureSampleType, UniformBuffer,
+            binding_types::{sampler, storage_buffer_read_only, texture_3d, uniform_buffer},
         },
         renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue},
         texture::GpuImage,
@@ -22,7 +23,7 @@ use std::borrow::Cow;
 
 use crate::{
     compression::{
-        CloudDetailCompression, CompressionMethod, CompressionPrecision, TvolHeaderUniform,
+        CloudDetailCompression, CloudDetailPreset, StreamingCacheImages, TvolHeaderUniform,
     },
     config::CloudsConfig,
 };
@@ -49,8 +50,7 @@ struct CloudsImageBindGroup(BindGroup);
 
 /// One uploaded compressed detail variant: header uniform + packed payload.
 struct TvolGpuVariant {
-    method: CompressionMethod,
-    precision: CompressionPrecision,
+    preset: CloudDetailPreset,
     header: UniformBuffer<TvolHeaderUniform>,
     data: Buffer,
 }
@@ -62,14 +62,8 @@ struct CloudDetailGpu {
 }
 
 impl CloudDetailGpu {
-    fn variant(
-        &self,
-        method: CompressionMethod,
-        precision: CompressionPrecision,
-    ) -> Option<&TvolGpuVariant> {
-        self.variants
-            .iter()
-            .find(|v| v.method == method && v.precision == precision)
+    fn variant(&self, preset: CloudDetailPreset) -> Option<&TvolGpuVariant> {
+        self.variants.iter().find(|v| v.preset == preset)
     }
 }
 
@@ -85,7 +79,10 @@ fn prepare_cloud_detail_buffers(
     let Some(compression) = compression else {
         return;
     };
-    for variant in compression.variants() {
+    for (index, variant) in compression.variants().iter().enumerate() {
+        let Some(preset) = CloudDetailPreset::ALL.get(index).copied() else {
+            continue;
+        };
         let mut header = UniformBuffer::from(TvolHeaderUniform::from(&variant.header));
         header.write_buffer(&render_device, &render_queue);
         let mut payload = Vec::with_capacity(variant.words.len() * 4);
@@ -98,8 +95,7 @@ fn prepare_cloud_detail_buffers(
             usage: BufferUsages::STORAGE,
         });
         cloud_detail_gpu.variants.push(TvolGpuVariant {
-            method: variant.method,
-            precision: variant.precision,
+            preset,
             header,
             data,
         });
@@ -114,15 +110,27 @@ fn prepare_uniforms_bind_group(
     render_queue: Res<RenderQueue>,
     mut clouds_uniform_buffer: ResMut<CloudsUniformBuffer>,
     cloud_detail_gpu: Res<CloudDetailGpu>,
+    streaming_cache_images: Option<Res<StreamingCacheImages>>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
     camera: ResMut<CameraMatrices>,
     clouds_config: Res<CloudsConfig>,
     render_device: Res<RenderDevice>,
     time: Res<Time>,
 ) {
-    let Some(tvol_variant) = cloud_detail_gpu.variant(
-        clouds_config.compression_method,
-        clouds_config.compression_precision,
-    ) else {
+    let Some(tvol_variant) = cloud_detail_gpu.variant(clouds_config.detail_preset) else {
+        return;
+    };
+    // The cache texture binding is required even in dense / on-the-fly mode.
+    // Prefer the selected preset, fall back to any cache that is ready.
+    let cache_image = streaming_cache_images.as_ref().and_then(|images| {
+        images
+            .get(clouds_config.detail_preset)
+            .or_else(|| images.any())
+    });
+    let Some(cache_image) = cache_image else {
+        return;
+    };
+    let Some(cache_gpu_image) = gpu_images.get(cache_image) else {
         return;
     };
     let buffer = clouds_uniform_buffer.buffer.get_mut();
@@ -148,15 +156,21 @@ fn prepare_uniforms_bind_group(
     buffer.clouds_min_transmittance = clouds_config.clouds_min_transmittance;
     buffer.clouds_base_scale = clouds_config.clouds_base_scale;
     buffer.clouds_detail_scale = clouds_config.clouds_detail_scale;
-    buffer.use_compressed_detail = u32::from(clouds_config.use_compressed_detail);
+    buffer.detail_mode = clouds_config.detail_mode.as_u32();
     buffer.sun_dir = clouds_config.sun_dir;
     buffer.sun_color = clouds_config.sun_color;
     buffer.camera_translation = camera.translation;
-    buffer.time = time.elapsed_secs_wrapped();
+    // Capture mode freezes the animation clock so every mode renders the exact
+    // same cloud frame.
+    buffer.time = clouds_config
+        .frozen_time
+        .unwrap_or_else(|| time.elapsed_secs_wrapped());
     buffer.reprojection_strength = clouds_config.reprojection_strength;
     buffer.inverse_camera_view = camera.inverse_camera_view;
     buffer.inverse_camera_projection = camera.inverse_camera_projection;
-    buffer.wind_displacement += time.delta_secs() * clouds_config.wind_velocity;
+    if clouds_config.frozen_time.is_none() {
+        buffer.wind_displacement += time.delta_secs() * clouds_config.wind_velocity;
+    }
 
     clouds_uniform_buffer
         .buffer
@@ -169,6 +183,8 @@ fn prepare_uniforms_bind_group(
             clouds_uniform_buffer.buffer.binding().unwrap().clone(),
             tvol_variant.header.binding().unwrap(),
             tvol_variant.data.as_entire_binding(),
+            &cache_gpu_image.texture_view,
+            &cache_gpu_image.sampler,
         )),
     );
     commands.insert_resource(CloudsUniformBindGroup(bind_group_uniforms));
@@ -225,6 +241,10 @@ impl FromWorld for CloudsPipeline {
                 uniform_buffer::<CloudsUniform>(false),
                 uniform_buffer::<TvolHeaderUniform>(false),
                 storage_buffer_read_only::<u32>(false),
+                // bevy-tvol v0.5 streaming cache: R32Float Texture3D +
+                // hardware-filtering sampler.
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
             ),
         );
 
@@ -333,6 +353,7 @@ impl Plugin for CloudsComputePlugin {
         app.add_plugins(ExtractResourcePlugin::<CloudsImage>::default());
         app.add_plugins(ExtractResourcePlugin::<CloudsUniform>::default());
         app.add_plugins(ExtractResourcePlugin::<CloudDetailCompression>::default());
+        app.add_plugins(ExtractResourcePlugin::<StreamingCacheImages>::default());
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app.add_systems(
