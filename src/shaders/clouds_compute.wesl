@@ -1,4 +1,5 @@
-#import bevy_open_world::common
+import bevy_volumetric_clouds::shaders::common;
+import bevy_tvol::shaders::tvol_sample::{TvolHeader, tvol_sample_grid};
 
 const EPSILON = 0.000001;
 const MAX_DISTANCE = 1.0e9;
@@ -14,6 +15,7 @@ struct Config {
     clouds_density: f32,
     clouds_detail_scale: f32,
     clouds_detail_strength: f32,
+    use_compressed_detail: u32,
     clouds_base_edge_softness: f32,
     clouds_bottom_softness: f32,
     clouds_shadow_raymarch_steps_count: u32,
@@ -38,6 +40,10 @@ struct Config {
 };
 
 @group(0) @binding(0) var<uniform> config: Config;
+// bevy-tvol factor-space sampler bindings, required by
+// `bevy_tvol::shaders::tvol_sample`.
+@group(0) @binding(1) var<uniform> tvol_header: TvolHeader;
+@group(0) @binding(2) var<storage, read> tvol_data: array<u32>;
 
 @group(1) @binding(0) var clouds_render_texture: texture_storage_2d<rgba32float, read_write>;
 @group(1) @binding(1) var clouds_atlas_texture: texture_storage_2d<rgba32float, read_write>;
@@ -71,6 +77,17 @@ fn cloud_map_base(p: vec3f, normalized_height: f32) -> f32 {
 
 fn cloud_map_detail(position: vec3f) -> f32 {
     let p = abs(position) * (0.0016 * config.clouds_base_scale * config.clouds_detail_scale);
+
+    if (config.use_compressed_detail != 0u) {
+        // WESL strips main-module declarations that are only referenced from
+        // imported modules; this keeps the sampler's data binding alive.
+        let _tvol_data_len = arrayLength(&tvol_data);
+        // The compressed volume is a periodic extension (33³ with slice 32
+        // duplicating slice 0), so wrapping to [0, 32) preserves the original
+        // repeat semantics while bevy-tvol interpolates trilinearly in
+        // factor space.
+        return tvol_sample_grid(tvol_header, p % WORLEY_RESOLUTION_F32, 0u);
+    }
 
     // TODO: add bilinear filtering
     var p1 = p % 32.0;

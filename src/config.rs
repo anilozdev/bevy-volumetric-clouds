@@ -1,5 +1,7 @@
 use bevy::prelude::*;
 
+use crate::compression::{CompressionMethod, CompressionPrecision};
+
 #[derive(Resource, Clone, Copy)]
 /// The configuration that gets passed to the compute shader that renders the clouds.
 ///
@@ -74,6 +76,13 @@ pub struct CloudsConfig {
     pub render_resolution: Vec2,
     /// Velocity of the wind.
     pub wind_velocity: Vec3,
+    /// Sample the 3D detail noise from the bevy-tvol compressed representation
+    /// instead of the dense `Texture3D`. Toggle at runtime with `T`.
+    pub use_compressed_detail: bool,
+    /// Factorization used when [`Self::use_compressed_detail`] is enabled.
+    pub compression_method: CompressionMethod,
+    /// Storage precision used when [`Self::use_compressed_detail`] is enabled.
+    pub compression_precision: CompressionPrecision,
 }
 
 impl Default for CloudsConfig {
@@ -106,6 +115,9 @@ impl Default for CloudsConfig {
             ui_visible: true,
             render_resolution: Vec2::new(1920.0, 1080.0),
             wind_velocity: Vec3::new(-1.1, 0.0, 2.3),
+            use_compressed_detail: false,
+            compression_method: CompressionMethod::default(),
+            compression_precision: CompressionPrecision::default(),
         }
     }
 }

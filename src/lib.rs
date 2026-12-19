@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+/// Tucker / Tensor-Train compression of the 3D cloud detail noise.
+pub mod compression;
 mod compute;
 /// Controls the compute shader which renders the volumetric clouds.
 pub mod config;
@@ -20,6 +22,7 @@ use self::ui::ui_system;
 use bevy_egui::EguiPrimaryContextPass;
 
 use crate::{
+    compression::CloudDetailCompression,
     compute::CameraMatrices,
     config::CloudsConfig,
     images::build_images,
@@ -38,8 +41,16 @@ pub struct CloudsPlugin;
 impl Plugin for CloudsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(CloudsConfig::default())
-            .add_plugins((CloudsComputePlugin, CloudsShaderPlugin))
-            .add_systems(Startup, (clouds_setup, setup_daylight))
+            .add_plugins((
+                CloudsComputePlugin,
+                CloudsShaderPlugin,
+                bevy_tvol::TvolPlugin,
+            ))
+            .add_systems(
+                Startup,
+                (clouds_setup, setup_daylight, setup_cloud_detail_compression),
+            )
+            .add_systems(Update, toggle_compressed_detail)
             .add_systems(
                 PostUpdate,
                 (update_skybox_transform, update_camera_matrices)
@@ -47,6 +58,18 @@ impl Plugin for CloudsPlugin {
             );
         #[cfg(feature = "debug")]
         app.add_systems(EguiPrimaryContextPass, ui_system);
+    }
+}
+
+fn setup_cloud_detail_compression(mut commands: Commands) {
+    commands.insert_resource(CloudDetailCompression::generate());
+}
+
+/// `T` switches the 3D detail noise between the dense `Texture3D` and the
+/// bevy-tvol compressed representation at runtime.
+fn toggle_compressed_detail(keys: Res<ButtonInput<KeyCode>>, mut config: ResMut<CloudsConfig>) {
+    if keys.just_pressed(KeyCode::KeyT) {
+        config.use_compressed_detail = !config.use_compressed_detail;
     }
 }
 

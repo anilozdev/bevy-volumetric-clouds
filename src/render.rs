@@ -28,7 +28,7 @@ pub(crate) struct CloudsMaterial {
 impl Material for CloudsMaterial {
     fn fragment_shader() -> ShaderRef {
         ShaderRef::Path(
-            AssetPath::from_path_buf(embedded_path!("shaders/clouds.wgsl")).with_source("embedded"),
+            AssetPath::from_path_buf(embedded_path!("shaders/clouds.wesl")).with_source("embedded"),
         )
     }
 }
@@ -37,10 +37,10 @@ pub(crate) struct CloudsShaderPlugin;
 
 impl Plugin for CloudsShaderPlugin {
     fn build(&self, app: &mut App) {
-        load_shader_library!(app, "shaders/common.wgsl");
+        load_shader_library!(app, "shaders/common.wesl");
 
-        embedded_asset!(app, "shaders/clouds.wgsl");
-        embedded_asset!(app, "shaders/clouds_compute.wgsl");
+        embedded_asset!(app, "shaders/clouds.wesl");
+        embedded_asset!(app, "shaders/clouds_compute.wesl");
 
         app.add_plugins(MaterialPlugin::<CloudsMaterial>::default());
     }

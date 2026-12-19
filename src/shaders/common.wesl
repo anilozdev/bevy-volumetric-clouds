@@ -1,5 +1,3 @@
-#define_import_path bevy_open_world::common
-
 const UI0 = u32(1597334673);
 const UI1 = u32(3812015801);
 const UI3 = vec3u(UI0, UI1, u32(2798796415));

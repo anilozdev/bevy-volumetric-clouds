@@ -4,7 +4,10 @@ use bevy_egui::{
     egui::{self, Color32, Pos2, Ui},
 };
 
-use super::config::CloudsConfig;
+use super::{
+    compression::{CloudDetailCompression, CompressionMethod, CompressionPrecision},
+    config::CloudsConfig,
+};
 
 #[expect(dead_code)]
 fn color_picker(title: &str, color: &mut Vec4, ui: &mut Ui) {
@@ -23,7 +26,79 @@ fn color_picker(title: &str, color: &mut Vec4, ui: &mut Ui) {
     ui.end_row();
 }
 
-pub fn clouds_ui(config: &mut CloudsConfig, ui: &mut Ui) {
+fn compression_ui(
+    config: &mut CloudsConfig,
+    compression: Option<&CloudDetailCompression>,
+    ui: &mut Ui,
+) {
+    ui.checkbox(
+        &mut config.use_compressed_detail,
+        "bevy-tvol compressed detail (T)",
+    );
+    ui.end_row();
+
+    egui::ComboBox::from_id_salt("compression_method")
+        .selected_text(config.compression_method.label())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                &mut config.compression_method,
+                CompressionMethod::TensorTrain,
+                "Tensor-Train",
+            );
+            ui.selectable_value(
+                &mut config.compression_method,
+                CompressionMethod::Tucker,
+                "Tucker",
+            );
+        });
+    ui.end_row();
+
+    egui::ComboBox::from_id_salt("compression_precision")
+        .selected_text(config.compression_precision.label())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                &mut config.compression_precision,
+                CompressionPrecision::F16,
+                "f16 storage",
+            );
+            ui.selectable_value(
+                &mut config.compression_precision,
+                CompressionPrecision::F32,
+                "f32 storage",
+            );
+        });
+    ui.end_row();
+
+    if let Some(compression) = compression {
+        let dense = compression.dense_rgba_bytes();
+        ui.label(format!("Dense Texture3D: {dense} B ({} KiB)", dense / 1024));
+        ui.end_row();
+        if let Some(variant) =
+            compression.variant(config.compression_method, config.compression_precision)
+        {
+            let vram = variant.vram_bytes();
+            ui.label(format!(
+                "bevy-tvol {}: {} B ({:.2}x, {:.1} KiB)",
+                variant.label(),
+                vram,
+                dense as f64 / vram as f64,
+                vram as f64 / 1024.0
+            ));
+            ui.end_row();
+            ui.label(format!(
+                "PSNR {:.2} dB, RMSE {:.5}",
+                variant.metrics.psnr_db, variant.metrics.rmse
+            ));
+            ui.end_row();
+        }
+    }
+}
+
+pub fn clouds_ui(
+    config: &mut CloudsConfig,
+    compression: Option<&CloudDetailCompression>,
+    ui: &mut Ui,
+) {
     ui.add(egui::Slider::new(&mut config.clouds_raymarch_steps_count, 1..=100).text("March steps"));
     ui.end_row();
     ui.add(
@@ -105,6 +180,8 @@ pub fn clouds_ui(config: &mut CloudsConfig, ui: &mut Ui) {
     ui.add(egui::Slider::new(&mut config.wind_velocity.z, -100.0..=100.0).text("z"));
     ui.end_row();
 
+    compression_ui(config, compression, ui);
+
     // These colors are HDR and have values higher than 255 which are clamped to 255 by the ui picker
     // TODO: find a way to let the UI not clamp them.
     // color_picker("clouds_ambient_color_top", &mut config.clouds_ambient_color_top, ui);
@@ -119,6 +196,7 @@ pub fn clouds_ui(config: &mut CloudsConfig, ui: &mut Ui) {
 /// Add an [`egui::Window`] that
 pub fn ui_system(
     mut clouds_config: ResMut<CloudsConfig>,
+    compression: Option<Res<CloudDetailCompression>>,
     mut contexts: EguiContexts,
     keys: Res<ButtonInput<KeyCode>>,
 ) {
@@ -135,7 +213,7 @@ pub fn ui_system(
                     .spacing([40.0, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        clouds_ui(clouds_config.as_mut(), ui);
+                        clouds_ui(clouds_config.as_mut(), compression.as_deref(), ui);
                     });
             });
     }

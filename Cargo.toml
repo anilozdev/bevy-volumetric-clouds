@@ -50,6 +50,10 @@ bevy_egui = { version = "0.43.1", default-features = false, optional = true, fea
   "render",
 ] }
 
+# Volumetric compression: Tucker (HOSVD) and Tensor-Train for 3D cloud noise.
+tvol-core = { git = "https://github.com/anilozdev/bevy-tvol", branch = "main" }
+bevy_tvol = { git = "https://github.com/anilozdev/bevy-tvol", branch = "main" }
+
 [lints.clippy]
 doc_markdown = "warn"
 manual_let_else = "warn"

@@ -8,9 +8,10 @@ use bevy::{
         render_asset::RenderAssets,
         render_resource::{
             AsBindGroup, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
-            BindGroupLayoutEntries, CachedComputePipelineId, CachedPipelineState,
-            ComputePassDescriptor, ComputePipelineDescriptor, PipelineCache, ShaderStages,
-            binding_types::uniform_buffer,
+            BindGroupLayoutEntries, Buffer, BufferInitDescriptor, BufferUsages,
+            CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor,
+            ComputePipelineDescriptor, PipelineCache, ShaderStages, UniformBuffer,
+            binding_types::{storage_buffer_read_only, uniform_buffer},
         },
         renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue},
         texture::GpuImage,
@@ -19,7 +20,12 @@ use bevy::{
 /// Controls the compute shader which renders the volumetric clouds.
 use std::borrow::Cow;
 
-use crate::config::CloudsConfig;
+use crate::{
+    compression::{
+        CloudDetailCompression, CompressionMethod, CompressionPrecision, TvolHeaderUniform,
+    },
+    config::CloudsConfig,
+};
 
 use super::{
     images::IMAGE_SIZE,
@@ -41,6 +47,65 @@ struct CloudsUniformBindGroup(BindGroup);
 #[derive(Resource)]
 struct CloudsImageBindGroup(BindGroup);
 
+/// One uploaded compressed detail variant: header uniform + packed payload.
+struct TvolGpuVariant {
+    method: CompressionMethod,
+    precision: CompressionPrecision,
+    header: UniformBuffer<TvolHeaderUniform>,
+    data: Buffer,
+}
+
+/// GPU buffers for every compressed detail variant, created once.
+#[derive(Resource, Default)]
+struct CloudDetailGpu {
+    variants: Vec<TvolGpuVariant>,
+}
+
+impl CloudDetailGpu {
+    fn variant(
+        &self,
+        method: CompressionMethod,
+        precision: CompressionPrecision,
+    ) -> Option<&TvolGpuVariant> {
+        self.variants
+            .iter()
+            .find(|v| v.method == method && v.precision == precision)
+    }
+}
+
+fn prepare_cloud_detail_buffers(
+    mut cloud_detail_gpu: ResMut<CloudDetailGpu>,
+    compression: Option<Res<CloudDetailCompression>>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+) {
+    if !cloud_detail_gpu.variants.is_empty() {
+        return;
+    }
+    let Some(compression) = compression else {
+        return;
+    };
+    for variant in compression.variants() {
+        let mut header = UniformBuffer::from(TvolHeaderUniform::from(&variant.header));
+        header.write_buffer(&render_device, &render_queue);
+        let mut payload = Vec::with_capacity(variant.words.len() * 4);
+        for word in &variant.words {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        let data = render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("cloud_detail_tvol_data"),
+            contents: &payload,
+            usage: BufferUsages::STORAGE,
+        });
+        cloud_detail_gpu.variants.push(TvolGpuVariant {
+            method: variant.method,
+            precision: variant.precision,
+            header,
+            data,
+        });
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn prepare_uniforms_bind_group(
     mut commands: Commands,
@@ -48,11 +113,18 @@ fn prepare_uniforms_bind_group(
     pipeline_cache: Res<PipelineCache>,
     render_queue: Res<RenderQueue>,
     mut clouds_uniform_buffer: ResMut<CloudsUniformBuffer>,
+    cloud_detail_gpu: Res<CloudDetailGpu>,
     camera: ResMut<CameraMatrices>,
     clouds_config: Res<CloudsConfig>,
     render_device: Res<RenderDevice>,
     time: Res<Time>,
 ) {
+    let Some(tvol_variant) = cloud_detail_gpu.variant(
+        clouds_config.compression_method,
+        clouds_config.compression_precision,
+    ) else {
+        return;
+    };
     let buffer = clouds_uniform_buffer.buffer.get_mut();
 
     buffer.clouds_raymarch_steps_count = clouds_config.clouds_raymarch_steps_count;
@@ -76,6 +148,7 @@ fn prepare_uniforms_bind_group(
     buffer.clouds_min_transmittance = clouds_config.clouds_min_transmittance;
     buffer.clouds_base_scale = clouds_config.clouds_base_scale;
     buffer.clouds_detail_scale = clouds_config.clouds_detail_scale;
+    buffer.use_compressed_detail = u32::from(clouds_config.use_compressed_detail);
     buffer.sun_dir = clouds_config.sun_dir;
     buffer.sun_color = clouds_config.sun_color;
     buffer.camera_translation = camera.translation;
@@ -92,7 +165,11 @@ fn prepare_uniforms_bind_group(
     let bind_group_uniforms = render_device.create_bind_group(
         None,
         &pipeline_cache.get_bind_group_layout(&pipeline.uniform_bind_group_layout),
-        &BindGroupEntries::single(clouds_uniform_buffer.buffer.binding().unwrap().clone()),
+        &BindGroupEntries::sequential((
+            clouds_uniform_buffer.buffer.binding().unwrap().clone(),
+            tvol_variant.header.binding().unwrap(),
+            tvol_variant.data.as_entire_binding(),
+        )),
     );
     commands.insert_resource(CloudsUniformBindGroup(bind_group_uniforms));
 }
@@ -139,12 +216,16 @@ impl FromWorld for CloudsPipeline {
     fn from_world(world: &mut World) -> Self {
         let render_device = world.resource::<RenderDevice>();
         let texture_bind_group_layout = CloudsImage::bind_group_layout_descriptor(render_device);
-        let shader = load_embedded_asset!(world, "shaders/clouds_compute.wgsl");
+        let shader = load_embedded_asset!(world, "shaders/clouds_compute.wesl");
         let pipeline_cache = world.resource::<PipelineCache>();
 
         let entries = BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
-            (uniform_buffer::<CloudsUniform>(false),),
+            (
+                uniform_buffer::<CloudsUniform>(false),
+                uniform_buffer::<TvolHeaderUniform>(false),
+                storage_buffer_read_only::<u32>(false),
+            ),
         );
 
         let uniform_bind_group_layout =
@@ -251,6 +332,7 @@ impl Plugin for CloudsComputePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ExtractResourcePlugin::<CloudsImage>::default());
         app.add_plugins(ExtractResourcePlugin::<CloudsUniform>::default());
+        app.add_plugins(ExtractResourcePlugin::<CloudDetailCompression>::default());
 
         let render_app = app.sub_app_mut(RenderApp);
         render_app.add_systems(
@@ -259,7 +341,9 @@ impl Plugin for CloudsComputePlugin {
         );
         render_app.add_systems(
             Render,
-            prepare_uniforms_bind_group.in_set(RenderSystems::PrepareResources),
+            (prepare_cloud_detail_buffers, prepare_uniforms_bind_group)
+                .chain()
+                .in_set(RenderSystems::PrepareResources),
         );
         render_app.add_systems(
             RenderGraph,
@@ -276,6 +360,7 @@ impl Plugin for CloudsComputePlugin {
         let render_app = app.sub_app_mut(RenderApp);
         render_app.init_resource::<CloudsPipeline>();
         render_app.init_resource::<CloudsUniformBuffer>();
+        render_app.init_resource::<CloudDetailGpu>();
         render_app.init_resource::<CloudsState>();
     }
 }
